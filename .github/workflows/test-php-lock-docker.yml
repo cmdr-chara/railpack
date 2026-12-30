@@ -1,0 +1,103 @@
+name: PHP lockfile Docker regression (#888)
+
+on:
+  push:
+    branches: ["test/php-lock-docker-888"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: docker/setup-docker-action@73d4724fbf5a35e09681793722cf06186c27f833
+        with:
+          version: v29.6.2
+      - name: Compile baseline and patched Railpack
+        shell: bash
+        run: |
+          set -euxo pipefail
+          git worktree add --detach "$RUNNER_TEMP/railpack-baseline" 7be2d0d87313fec75b037a1963e809864e0bddc1
+          (cd "$RUNNER_TEMP/railpack-baseline" && go build -o "$RUNNER_TEMP/railpack-before" ./cmd/cli)
+          go build -o "$RUNNER_TEMP/railpack-after" ./cmd/cli
+          go test ./core/providers/php -run 'TestPhpResolvesCompatibleLockedVersion|TestComposerPHPConstraint' -count=1
+      - name: Generate a real Composer lock on PHP 8.4
+        shell: bash
+        run: |
+          set -euxo pipefail
+          fixture="$RUNNER_TEMP/php-fixture"
+          mkdir -p "$fixture"
+          cat > "$fixture/composer.json" <<'JSON'
+          {"require":{"php":"^8.3","symfony/console":"8.2.2"}}
+          JSON
+          cat > "$fixture/index.php" <<'PHP'
+          <?php
+          require __DIR__ . '/vendor/autoload.php';
+          $app = new Symfony\Component\Console\Application();
+          echo 'php-lock-regression-ok PHP ' . PHP_VERSION . PHP_EOL;
+          PHP
+          composer_id=$(docker create composer:2)
+          docker cp "$composer_id:/usr/bin/composer" "$RUNNER_TEMP/composer.phar"
+          docker rm "$composer_id"
+          docker run --rm --entrypoint php \
+            -e COMPOSER_HOME=/tmp/composer -e COMPOSER_ALLOW_SUPERUSER=1 \
+            -u "$(id -u):$(id -g)" -v "$fixture:/app" \
+            -v "$RUNNER_TEMP/composer.phar:/composer.phar:ro" -w /app \
+            dunglas/frankenphp:php8.4.29-trixie \
+            /composer.phar update --no-install --no-interaction --no-scripts --no-plugins
+          jq -e '.packages[] | select(.name == "symfony/console") | .require.php' "$fixture/composer.lock"
+          test ! -e "$fixture/vendor"
+      - name: Start disposable BuildKit daemon
+        run: |
+          set -euxo pipefail
+          docker run --privileged -d --name buildkit-888 moby/buildkit:v0.35.2
+          for i in $(seq 1 30); do
+            if docker exec buildkit-888 buildctl debug workers; then exit 0; fi
+            sleep 2
+          done
+          docker logs buildkit-888
+          exit 1
+      - name: Reproduce baseline failure
+        env:
+          BUILDKIT_HOST: docker-container://buildkit-888
+        shell: bash
+        run: |
+          set -euxo pipefail
+          fixture="$RUNNER_TEMP/php-fixture"
+          "$RUNNER_TEMP/railpack-before" plan "$fixture" > "$RUNNER_TEMP/before-plan.json"
+          jq -er '[.steps[] | .inputs[]? | .image? // empty | select(startswith("dunglas/frankenphp:php8.3."))] | select(length == 1) | .[0]' "$RUNNER_TEMP/before-plan.json"
+          set +e
+          "$RUNNER_TEMP/railpack-before" build --progress plain --name php-lock-before:local "$fixture" 2>&1 | tee "$RUNNER_TEMP/before.log"
+          status=${PIPESTATUS[0]}
+          set -e
+          test "$status" -ne 0
+          grep -Ei 'requires php|php version.*does not satisfy|does not satisfy that requirement' "$RUNNER_TEMP/before.log"
+      - name: Build patched Docker image and run app
+        env:
+          BUILDKIT_HOST: docker-container://buildkit-888
+        shell: bash
+        run: |
+          set -euxo pipefail
+          fixture="$RUNNER_TEMP/php-fixture"
+          "$RUNNER_TEMP/railpack-after" plan "$fixture" > "$RUNNER_TEMP/after-plan.json"
+          jq -er '[.steps[] | .inputs[]? | .image? // empty | select(startswith("dunglas/frankenphp:php8.4."))] | select(length == 1) | .[0]' "$RUNNER_TEMP/after-plan.json"
+          "$RUNNER_TEMP/railpack-after" build --progress plain --name php-lock-after:local "$fixture" 2>&1 | tee "$RUNNER_TEMP/after.log"
+          docker image inspect php-lock-after:local --format '{{.Id}} {{.Size}}'
+          docker run --rm --entrypoint php php-lock-after:local /app/index.php | tee "$RUNNER_TEMP/runtime.log"
+          grep -E '^php-lock-regression-ok PHP 8\.4\.' "$RUNNER_TEMP/runtime.log"
+      - name: Clean up local runner images
+        if: always()
+        run: |
+          docker rm -f buildkit-888 || true
+          docker image rm php-lock-before:local php-lock-after:local || true
